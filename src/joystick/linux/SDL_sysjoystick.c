@@ -1545,6 +1545,191 @@ static SDL_sensorlist_item *GetSensor(SDL_joylist_item *item)
     return NULL;
 }
 
+#ifdef SDL_PLATFORM_LINUX
+/* Kernel HID drivers (hid-sinput, hid-playstation, ...) register their LEDs and
+ * battery as children of the HID device, which is the parent of the input device:
+ *   /sys/class/input/eventN/device/device/{leds,power_supply}/...
+ */
+static bool LINUX_ReadSysfs(const char *dir, const char *file, char *buf, size_t len)
+{
+    char path[PATH_MAX];
+    ssize_t n;
+    int fd;
+
+    (void)SDL_snprintf(path, sizeof(path), "%s/%s", dir, file);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    n = read(fd, buf, len - 1);
+    close(fd);
+    if (n <= 0) {
+        return false;
+    }
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == ' ')) {
+        --n;
+    }
+    buf[n] = '\0';
+    return true;
+}
+
+static bool LINUX_WriteSysfs(const char *dir, const char *file, const char *value)
+{
+    char path[PATH_MAX];
+    size_t len = SDL_strlen(value);
+    ssize_t n;
+    int fd;
+
+    (void)SDL_snprintf(path, sizeof(path), "%s/%s", dir, file);
+    fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return SDL_SetError("Couldn't open %s: %s", path, strerror(errno));
+    }
+    n = write(fd, value, len);
+    close(fd);
+    if (n != (ssize_t)len) {
+        return SDL_SetError("Couldn't write %s: %s", path, strerror(errno));
+    }
+    return true;
+}
+
+static void LINUX_FindSysfsLEDsAndBattery(struct joystick_hwdata *hwdata, const char *devpath)
+{
+    const char *node = SDL_strrchr(devpath, '/');
+    char hid_dir[PATH_MAX];
+    char dir[PATH_MAX];
+    char buf[64];
+    struct dirent *entry;
+    DIR *d;
+
+    node = node ? node + 1 : devpath;
+    (void)SDL_snprintf(hid_dir, sizeof(hid_dir), "/sys/class/input/%s/device/device", node);
+
+    (void)SDL_snprintf(dir, sizeof(dir), "%s/leds", hid_dir);
+    d = opendir(dir);
+    if (d) {
+        while ((entry = readdir(d)) != NULL) {
+            const char *name = entry->d_name;
+            const char *player = SDL_strstr(name, ":player-");
+            size_t len = SDL_strlen(name);
+            const char *suffix = ":rgb:indicator";
+            size_t suffix_len = SDL_strlen(suffix);
+
+            if (len > suffix_len && SDL_strcmp(name + len - suffix_len, suffix) == 0) {
+                if (!hwdata->rgb_led_path) {
+                    SDL_asprintf(&hwdata->rgb_led_path, "%s/%s", dir, name);
+                }
+            } else if (player) {
+                int index = SDL_atoi(player + 8) - 1;
+                if (index >= 0 && index < LINUX_MAX_PLAYER_LEDS && !hwdata->player_led_paths[index]) {
+                    SDL_asprintf(&hwdata->player_led_paths[index], "%s/%s", dir, name);
+                }
+            }
+        }
+        closedir(d);
+    }
+    // Only use a contiguous run of player LEDs starting at player-1
+    while (hwdata->num_player_leds < LINUX_MAX_PLAYER_LEDS &&
+           hwdata->player_led_paths[hwdata->num_player_leds]) {
+        ++hwdata->num_player_leds;
+    }
+
+    (void)SDL_snprintf(dir, sizeof(dir), "%s/power_supply", hid_dir);
+    d = opendir(dir);
+    if (d) {
+        while ((entry = readdir(d)) != NULL) {
+            char psy[PATH_MAX];
+
+            if (entry->d_name[0] == '.') {
+                continue;
+            }
+            (void)SDL_snprintf(psy, sizeof(psy), "%s/%s", dir, entry->d_name);
+            if (LINUX_ReadSysfs(psy, "type", buf, sizeof(buf)) && SDL_strcmp(buf, "Battery") == 0) {
+                hwdata->battery_path = SDL_strdup(psy);
+                break;
+            }
+        }
+        closedir(d);
+    }
+}
+
+static void LINUX_UpdateBattery(SDL_Joystick *joystick)
+{
+    struct joystick_hwdata *hwdata = joystick->hwdata;
+    SDL_PowerState state = SDL_POWERSTATE_UNKNOWN;
+    int percent = -1;
+    char buf[64];
+
+    if (LINUX_ReadSysfs(hwdata->battery_path, "present", buf, sizeof(buf)) && SDL_strcmp(buf, "0") == 0) {
+        SDL_SendJoystickPowerInfo(joystick, SDL_POWERSTATE_NO_BATTERY, -1);
+        return;
+    }
+    if (LINUX_ReadSysfs(hwdata->battery_path, "capacity", buf, sizeof(buf))) {
+        percent = SDL_clamp(SDL_atoi(buf), 0, 100);
+    }
+    if (LINUX_ReadSysfs(hwdata->battery_path, "status", buf, sizeof(buf))) {
+        if (SDL_strcmp(buf, "Charging") == 0) {
+            state = SDL_POWERSTATE_CHARGING;
+        } else if (SDL_strcmp(buf, "Full") == 0) {
+            state = SDL_POWERSTATE_CHARGED;
+        } else if (SDL_strcmp(buf, "Discharging") == 0 || SDL_strcmp(buf, "Not charging") == 0) {
+            state = SDL_POWERSTATE_ON_BATTERY;
+        }
+    }
+    if (state == SDL_POWERSTATE_UNKNOWN && percent >= 0) {
+        state = SDL_POWERSTATE_ON_BATTERY;
+    }
+    SDL_SendJoystickPowerInfo(joystick, state, percent);
+}
+#endif // SDL_PLATFORM_LINUX
+
+static bool LINUX_JoystickSetLED(SDL_Joystick *joystick, Uint8 red, Uint8 green, Uint8 blue)
+{
+#ifdef SDL_PLATFORM_LINUX
+    char value[32];
+
+    SDL_AssertJoysticksLocked();
+
+    if (joystick->hwdata->rgb_led_path) {
+        (void)SDL_snprintf(value, sizeof(value), "%u %u %u", red, green, blue);
+        // The kernel re-applies the current brightness when multi_intensity changes
+        if (!LINUX_WriteSysfs(joystick->hwdata->rgb_led_path, "multi_intensity", value)) {
+            return false;
+        }
+        // Full brightness, so the subled values equal the intensities
+        if (!LINUX_ReadSysfs(joystick->hwdata->rgb_led_path, "brightness", value, sizeof(value)) ||
+            SDL_strcmp(value, "255") != 0) {
+            return LINUX_WriteSysfs(joystick->hwdata->rgb_led_path, "brightness", "255");
+        }
+        return true;
+    }
+#else
+    (void)joystick;
+    (void)red;
+    (void)green;
+    (void)blue;
+#endif
+    return SDL_Unsupported();
+}
+
+static void LINUX_JoystickSetPlayerIndex(SDL_Joystick *joystick, int player_index)
+{
+#ifdef SDL_PLATFORM_LINUX
+    int i;
+
+    SDL_AssertJoysticksLocked();
+
+    /* Light the first (player_index + 1) LEDs, all off for no player.
+     * hid-sinput turns the number of lit LEDs into SInput's player number. */
+    for (i = 0; i < joystick->hwdata->num_player_leds; ++i) {
+        LINUX_WriteSysfs(joystick->hwdata->player_led_paths[i], "brightness", (i <= player_index) ? "1" : "0");
+    }
+#else
+    (void)joystick;
+    (void)player_index;
+#endif
+}
+
 static bool LINUX_JoystickOpen(SDL_Joystick *joystick, SDL_JoystickDevice *device)
 {
     SDL_joylist_item *item = (SDL_joylist_item *)device->internal;
@@ -1598,6 +1783,22 @@ static bool LINUX_JoystickOpen(SDL_Joystick *joystick, SDL_JoystickDevice *devic
     if (joystick->hwdata->ff_rumble || joystick->hwdata->ff_sine) {
         SDL_SetBooleanProperty(SDL_GetJoystickProperties(joystick), SDL_PROP_JOYSTICK_CAP_RUMBLE_BOOLEAN, true);
     }
+
+#ifdef SDL_PLATFORM_LINUX
+    if (!joystick->hwdata->classic) {
+        LINUX_FindSysfsLEDsAndBattery(joystick->hwdata, item->path);
+    }
+    if (joystick->hwdata->rgb_led_path) {
+        SDL_SetBooleanProperty(SDL_GetJoystickProperties(joystick), SDL_PROP_JOYSTICK_CAP_RGB_LED_BOOLEAN, true);
+    }
+    if (joystick->hwdata->num_player_leds > 0) {
+        SDL_SetBooleanProperty(SDL_GetJoystickProperties(joystick), SDL_PROP_JOYSTICK_CAP_PLAYER_LED_BOOLEAN, true);
+    }
+    if (joystick->hwdata->battery_path) {
+        LINUX_UpdateBattery(joystick);
+        joystick->hwdata->next_battery_poll = SDL_GetTicks() + 1000;
+    }
+#endif
     return true;
 }
 
@@ -2155,6 +2356,16 @@ static void LINUX_JoystickUpdate(SDL_Joystick *joystick)
             SDL_SendJoystickBall(0, joystick, (Uint8)i, xrel, yrel);
         }
     }
+
+#ifdef SDL_PLATFORM_LINUX
+    if (joystick->hwdata->battery_path) {
+        Uint64 now = SDL_GetTicks();
+        if (now >= joystick->hwdata->next_battery_poll) {
+            LINUX_UpdateBattery(joystick);
+            joystick->hwdata->next_battery_poll = now + 1000;
+        }
+    }
+#endif
 }
 
 // Function to close a joystick after use
@@ -2184,6 +2395,11 @@ static void LINUX_JoystickClose(SDL_Joystick *joystick)
         SDL_free(joystick->hwdata->hats);
         SDL_free(joystick->hwdata->balls);
         SDL_free(joystick->hwdata->fname);
+        SDL_free(joystick->hwdata->rgb_led_path);
+        for (int i = 0; i < LINUX_MAX_PLAYER_LEDS; ++i) {
+            SDL_free(joystick->hwdata->player_led_paths[i]);
+        }
+        SDL_free(joystick->hwdata->battery_path);
         SDL_free(joystick->hwdata);
     }
 }
@@ -2774,7 +2990,9 @@ SDL_JoystickDriver SDL_LINUX_JoystickDriver = {
     .GetGamepadMapping = LINUX_JoystickGetGamepadMapping,
     .Open = LINUX_JoystickOpen,
     .Rumble = LINUX_JoystickRumble,
+    .SetLED = LINUX_JoystickSetLED,
     .SetSensorsEnabled = LINUX_JoystickSetSensorsEnabled,
+    .SetPlayerIndex = LINUX_JoystickSetPlayerIndex,
     .Update = LINUX_JoystickUpdate,
     .Close = LINUX_JoystickClose,
     .Quit = LINUX_JoystickQuit
