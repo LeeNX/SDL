@@ -112,6 +112,14 @@ struct joystick_hwdata
     // Set when gamepad is pending removal due to ENODEV read error
     bool gone;
     bool sensor_gone;
+
+    // Kernel driver LED class / power_supply nodes under the HID device in sysfs
+#define LINUX_MAX_PLAYER_LEDS 8
+    char *rgb_led_path;                                // .../leds/<hid>:rgb:indicator
+    char *player_led_paths[LINUX_MAX_PLAYER_LEDS];     // .../leds/<hid>:<color>:player-N
+    int num_player_leds;
+    char *battery_path;                                // .../power_supply/<name>
+    Uint64 next_battery_poll;
 };
 
 #endif // SDL_sysjoystick_c_h_
